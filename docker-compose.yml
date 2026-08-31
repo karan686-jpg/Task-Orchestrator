@@ -1,0 +1,37 @@
+
+services:
+  # 1. The Database
+  mongodb:
+    image: mongo:latest
+    ports:
+      - "27017:27017"
+
+  # 2. The Ticket Rail
+  redis:
+    image: redis:alpine
+    ports:
+      - "6379:6379"
+
+  # 3. The Host Stand (Your API)
+  api:
+    build: . # Builds the Dockerfile in this directory
+    command: node backend/server.js
+    ports:
+      - "3000:3000"
+    environment:
+      - MONGO_URI=mongodb://mongodb:27017/task-orchestrator
+      - REDIS_HOST=redis
+    depends_on:
+      - mongodb
+      - redis
+
+  # 4. The Chefs (Your Worker)
+  worker:
+    build: . 
+    command: node backend/worker.js # Overrides CMD so it runs the worker script instead!
+    environment:
+      - MONGO_URI=mongodb://mongodb:27017/task-orchestrator
+      - REDIS_HOST=redis
+    depends_on:
+      - mongodb
+      - redis
