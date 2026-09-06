@@ -11,6 +11,14 @@ const taskSchema = new mongoose.Schema(
       type: Number,
       default: 0,
     },
+    type: {
+      type: String,
+      default: "generic",
+    },
+    payload: {
+      type: mongoose.Schema.Types.Mixed,
+      default: null,
+    },
     result: {
       type: String,
       default: null,

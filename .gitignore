@@ -8,6 +8,12 @@ yarn-error.log*
 coverage/
 **/coverage/
 
+# Build outputs
+dist/
+**/dist/
+build/
+**/build/
+
 # Environment files
 .env
 .env.local
@@ -22,6 +28,10 @@ __pycache__/
 *.pyc
 *.pyo
 .pytest_cache/
+
+# Generated Task Artifacts & Reports
+generated_reports/
+backend/generated_reports/
 
 # OS and IDE files
 .DS_Store

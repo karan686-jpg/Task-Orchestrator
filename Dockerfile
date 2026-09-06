@@ -2,13 +2,16 @@ FROM node:20-alpine
 
 WORKDIR /app
 
-COPY package*.json ./
+# Copy dependency manifests for optimal Docker layer caching
+COPY backend/package*.json ./backend/
 
-RUN npm install
+# Install dependencies inside backend directory
+RUN cd backend && npm install
 
-COPY ./backend ./backend
-COPY ./frontend ./frontend
+# Copy application source code
+COPY backend ./backend
 
 EXPOSE 3000
 
-CMD ["node", "server.js"]
+CMD ["node", "backend/server.js"]
+

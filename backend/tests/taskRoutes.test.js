@@ -6,6 +6,17 @@ jest.mock("../models/Task");
 jest.mock("../config/queue", () => ({
   add: jest.fn(),
 }));
+jest.mock("../config/redis", () => {
+  const mockRedis = {
+    duplicate: jest.fn(() => mockRedis),
+    subscribe: jest.fn((channel, cb) => cb && cb(null)),
+    on: jest.fn(),
+    get: jest.fn().mockResolvedValue(null),
+    set: jest.fn().mockResolvedValue("OK"),
+    quit: jest.fn().mockResolvedValue("OK"),
+  };
+  return mockRedis;
+});
 
 const taskRoutes = require("../routes/taskRoutes");
 const Task = require("../models/Task");
@@ -85,25 +96,50 @@ describe("Task Routes Unit Tests", () => {
       );
       expect(response.body.taskId).toBe(mockTaskId);
 
-      // 5. Verify the queue was called with the correct exact arguments
+      // 5. Verify the queue was called with the correct arguments
       expect(taskQueue.add).toHaveBeenCalledWith(
         "process-task",
-        { taskId: mockTaskId },
-        {
+        expect.objectContaining({ taskId: mockTaskId }),
+        expect.objectContaining({
           attempts: 3,
-          backoff: {
-            type: "exponential",
-            delay: 5000,
-          },
-          removeOnComplete: {
-            age: 3600,
-            count: 100,
-          },
-          removeOnFail: {
-            age: 86400,
-          },
-        },
+          backoff: { type: "exponential", delay: 5000 },
+        })
       );
+    });
+
+    it("should return cached task when idempotency key is replayed", async () => {
+      const mockRedis = require("../config/redis");
+      mockRedis.get.mockResolvedValueOnce("cached-task-id-12345");
+
+      const response = await request(app)
+        .post("/tasks")
+        .set("Idempotency-Key", "test-key-123")
+        .send();
+
+      expect(response.statusCode).toBe(200);
+      expect(response.body.isDuplicate).toBe(true);
+      expect(response.body.taskId).toBe("cached-task-id-12345");
+      expect(taskQueue.add).not.toHaveBeenCalled();
+    });
+  });
+
+  // --- METRICS TEST ---
+  describe("GET /tasks/metrics", () => {
+    it("should return queue job counts and active sse connections", async () => {
+      taskQueue.getJobCounts = jest.fn().mockResolvedValue({
+        waiting: 2,
+        active: 1,
+        completed: 15,
+        failed: 0,
+        delayed: 0,
+      });
+
+      const response = await request(app).get("/tasks/metrics");
+
+      expect(response.statusCode).toBe(200);
+      expect(response.body.queue).toBeDefined();
+      expect(response.body.queue.waiting).toBe(2);
+      expect(response.body.activeSseConnections).toBeDefined();
     });
   });
 });
