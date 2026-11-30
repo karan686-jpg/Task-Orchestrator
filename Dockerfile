@@ -11,7 +11,7 @@ RUN cd backend && npm install
 # Copy application source code
 COPY backend ./backend
 
-EXPOSE 3000
+EXPOSE 5000
 
 CMD ["node", "backend/server.js"]
 

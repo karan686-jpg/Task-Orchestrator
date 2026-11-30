@@ -1,169 +1,199 @@
 import React, { useState, useEffect } from 'react';
-import Header from './components/Header';
-import ClusterHealth from './components/ClusterHealth';
-import WorkloadSelector from './components/WorkloadSelector';
-import TaskMonitor from './components/TaskMonitor';
-import DeadLetterQueue from './components/DeadLetterQueue';
-import EventLog from './components/EventLog';
-import { WORKLOAD_TYPES } from './constants/workloads';
-import { submitTask, getFailedTasks, retryTask } from './services/api';
-import { useTaskStream } from './hooks/useTaskStream';
+
+const API_BASE = import.meta.env.VITE_API_BASE || 'http://localhost:5000';
 
 export default function App() {
-  const [selectedWorkload, setSelectedWorkload] = useState(WORKLOAD_TYPES[0].id);
-  const [isLaunching, setIsLaunching] = useState(false);
-  const [activeTaskId, setActiveTaskId] = useState(null);
+  const [sseConnected, setSseConnected] = useState(false);
   const [taskData, setTaskData] = useState(null);
   const [failedTasks, setFailedTasks] = useState([]);
-  const [logs, setLogs] = useState([
-    { id: 1, time: new Date().toLocaleTimeString(), text: 'Task Orchestrator UI initialized with Live SSE Stream.', type: 'info' },
-  ]);
+  const [lastKey, setLastKey] = useState(null);
+  const [banner, setBanner] = useState(null);
+  const [busy, setBusy] = useState(false);
 
-  const addLog = (text, type = 'info') => {
-    setLogs((prev) => [
-      { id: Date.now() + Math.random(), time: new Date().toLocaleTimeString(), text, type },
-      ...prev.slice(0, 49),
-    ]);
-  };
-
-  // Load failed tasks from Dead Letter Queue
-  const refreshFailedTasks = async () => {
+  const fetchFailedTasks = async () => {
     try {
-      const tasks = await getFailedTasks();
-      setFailedTasks(tasks);
+      const res = await fetch(`${API_BASE}/tasks/failed`);
+      if (res.ok) {
+        const data = await res.json();
+        setFailedTasks(data.tasks || []);
+      }
     } catch (err) {
-      console.warn('Could not load DLQ tasks:', err);
+      console.warn('Failed to fetch DLQ:', err.message);
     }
   };
 
   useEffect(() => {
-    refreshFailedTasks();
+    fetchFailedTasks();
+
+    // Real-time Server-Sent Events (SSE) stream pushed via Redis Pub/Sub (zero HTTP polling)
+    const es = new EventSource(`${API_BASE}/tasks/events/stream`);
+
+    es.onopen = () => setSseConnected(true);
+    es.onerror = () => setSseConnected(false);
+
+    es.onmessage = (event) => {
+      try {
+        const payload = JSON.parse(event.data);
+        if (payload.type === 'CONNECTED') return;
+
+        if (payload.taskId) {
+          setTaskData((prev) =>
+            prev && String(prev.taskId) === String(payload.taskId)
+              ? { ...prev, ...payload }
+              : prev
+          );
+        }
+
+        if (payload.status === 'FAILED') {
+          fetchFailedTasks();
+          setBanner({ text: `Task ${payload.taskId} moved to MongoDB DLQ after 3 retries.`, type: 'error' });
+        } else if (payload.status === 'COMPLETED') {
+          setBanner({ text: `Task ${payload.taskId} completed. PDF ready for download.`, type: 'success' });
+        }
+      } catch (err) {
+        console.warn('Invalid SSE payload:', err);
+      }
+    };
+
+    return () => es.close();
   }, []);
 
-  // Use Real-Time Server-Sent Events (SSE) stream for instant updates
-  const { isSseConnected } = useTaskStream({
-    activeTaskId,
-    onUpdate: (data) => {
-      setTaskData((prev) => ({ ...prev, ...data }));
-      addLog(
-        `Task ${activeTaskId} [${data.status}] — Progress: ${data.progress}%`,
-        data.status === 'COMPLETED' ? 'success' : data.status === 'FAILED' ? 'error' : 'info'
-      );
-    },
-    onComplete: (data) => {
-      setTaskData((prev) => ({ ...prev, ...data, status: 'COMPLETED', progress: 100 }));
-      addLog(`🎉 Task ${activeTaskId} successfully finished execution!`, 'success');
-    },
-    onFail: (data) => {
-      setTaskData((prev) => ({ ...prev, ...data, status: 'FAILED' }));
-      addLog(`⚠️ Task ${activeTaskId} exhausted all retries and landed in DLQ!`, 'error');
-      refreshFailedTasks();
-    },
-    onError: (err) => {
-      addLog(`Stream notice for task ${activeTaskId}: ${err.message}`, 'warn');
-    },
-  });
-
-  // Launch a new background task
-  const handleLaunchTask = async () => {
-    setIsLaunching(true);
-    const idempotencyKey = `job_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
-    addLog(`Submitting new task with Idempotency Key: ${idempotencyKey.substring(0, 12)}...`, 'info');
+  const dispatchTask = async (type, reuseKey = null) => {
+    setBusy(true);
+    const idempotencyKey = reuseKey || `job_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
 
     try {
-      const data = await submitTask(selectedWorkload, idempotencyKey);
-      const newTaskId = data.taskId;
-
-      setActiveTaskId(newTaskId);
-      setTaskData({
-        taskId: newTaskId,
-        status: 'PENDING',
-        progress: 0,
-        result: null,
+      const res = await fetch(`${API_BASE}/tasks`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Idempotency-Key': idempotencyKey,
+        },
+        body: JSON.stringify({ type, payload: { requestedAt: new Date().toISOString() } }),
       });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Submission failed');
 
+      setLastKey(idempotencyKey);
       if (data.isDuplicate) {
-        addLog(`🔁 Idempotent Replay: Task ${newTaskId} was already queued. Returned cached ticket!`, 'warn');
+        setBanner({ text: `Idempotent Replay (200 OK): Reused task ${data.taskId}`, type: 'warn' });
       } else {
-        addLog(`Ticket issued: ${newTaskId} (Dispatched to BullMQ Redis Queue)`, 'success');
+        setTaskData({ taskId: data.taskId, status: 'PENDING', progress: 0, result: null });
+        setBanner({ text: `Queued (201 Created): Task ${data.taskId}`, type: 'info' });
       }
     } catch (err) {
-      addLog(`Failed to submit task: ${err.message}`, 'error');
-      alert(`Error submitting task: ${err.message}. Is your backend server running on port 5000?`);
+      setBanner({ text: err.message, type: 'error' });
     } finally {
-      setIsLaunching(false);
+      setBusy(false);
     }
   };
 
-  // Retry a failed task
-  const handleRetryTask = async (taskIdToRetry) => {
-    addLog(`Initiating manual retry for Task: ${taskIdToRetry}...`, 'warn');
+  const retryTask = async (taskId) => {
     try {
-      await retryTask(taskIdToRetry);
-      addLog(`Task ${taskIdToRetry} reset to PENDING and re-queued into BullMQ!`, 'success');
+      const res = await fetch(`${API_BASE}/tasks/${taskId}/retry`, { method: 'POST' });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Retry failed');
 
-      setActiveTaskId(taskIdToRetry);
-      setTaskData({
-        taskId: taskIdToRetry,
-        status: 'PENDING',
-        progress: 0,
-        result: null,
-      });
-
-      refreshFailedTasks();
+      setTaskData({ taskId, status: 'PENDING', progress: 0, result: null });
+      setBanner({ text: `Task ${taskId} resurrected from DLQ and re-queued.`, type: 'info' });
+      fetchFailedTasks();
     } catch (err) {
-      addLog(`Failed to retry task: ${err.message}`, 'error');
+      setBanner({ text: err.message, type: 'error' });
     }
-  };
-
-  // Download real execution report PDF from backend API
-  const handleDownloadResult = () => {
-    if (!taskData) return;
-
-    const downloadUrl = `${import.meta.env.VITE_API_BASE || 'http://localhost:5000'}/tasks/${taskData.taskId}/download`;
-    
-    // Create invisible anchor to trigger browser native download
-    const link = document.createElement('a');
-    link.href = downloadUrl;
-    link.setAttribute('download', `Task_Report_${taskData.taskId.slice(-6)}.pdf`);
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-
-    addLog(`Downloading official PDF report for Task: ${taskData.taskId.slice(-6)}...`, 'success');
   };
 
   return (
-    <div className="app-container">
-      <Header />
+    <div className="container">
+      <header className="header">
+        <div>
+          <h1>Distributed Task Orchestrator</h1>
+          <p className="subtitle">Express + Redis Atomic Idempotency + BullMQ + SSE</p>
+        </div>
+        <span className={`badge ${sseConnected ? 'online' : 'offline'}`}>
+          {sseConnected ? 'SSE Live (Redis Pub/Sub)' : 'SSE Disconnected'}
+        </span>
+      </header>
 
-      <ClusterHealth
-        failedTasksCount={failedTasks.length}
-        isTaskActive={taskData?.status === 'PROCESSING'}
-      />
+      {banner && <div className={`banner ${banner.type}`}>{banner.text}</div>}
 
-      <main className="dashboard-grid">
-        <WorkloadSelector
-          selectedWorkload={selectedWorkload}
-          onSelectWorkload={setSelectedWorkload}
-          onLaunch={handleLaunchTask}
-          isLaunching={isLaunching}
-        />
+      <div className="grid">
+        <section className="card">
+          <h2>1. Task Ingestion</h2>
+          <p className="desc">
+            POST /tasks acquires an atomic 24h Redis key (SET NX EX), saves PENDING to MongoDB, and enqueues to BullMQ.
+          </p>
+          <div className="actions">
+            <button className="btn primary" disabled={busy} onClick={() => dispatchTask('pdf-report')}>
+              Dispatch PDF Task
+            </button>
+            <button
+              className="btn secondary"
+              disabled={busy || !lastKey}
+              onClick={() => dispatchTask('pdf-report', lastKey)}
+            >
+              Replay Same Idempotency Key
+            </button>
+            <button className="btn danger" disabled={busy} onClick={() => dispatchTask('fail-demo')}>
+              Simulate Worker Failure (DLQ)
+            </button>
+          </div>
+        </section>
 
-        <TaskMonitor
-          taskData={taskData}
-          onRetry={handleRetryTask}
-          onDownload={handleDownloadResult}
-        />
-      </main>
+        <section className="card">
+          <h2>2. Real-Time SSE Telemetry</h2>
+          {!taskData ? (
+            <p className="empty">No active task. Dispatch one to stream live progress without polling.</p>
+          ) : (
+            <div className="telemetry">
+              <div className="row">
+                <span className="mono">{taskData.taskId}</span>
+                <span className={`pill ${taskData.status?.toLowerCase()}`}>{taskData.status}</span>
+              </div>
+              <div className="progress-bar">
+                <div className="progress-fill" style={{ width: `${taskData.progress || 0}%` }} />
+              </div>
+              <div className="row">
+                <span>Progress</span>
+                <span className="mono">{taskData.progress || 0}%</span>
+              </div>
+              {taskData.result && <div className="result">{taskData.result}</div>}
+              {taskData.status === 'COMPLETED' && (
+                <a
+                  className="btn success"
+                  href={`${API_BASE}/tasks/${taskData.taskId}/download`}
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  Download Generated PDF
+                </a>
+              )}
+            </div>
+          )}
+        </section>
+      </div>
 
-      <section className="secondary-grid">
-        <DeadLetterQueue
-          failedTasks={failedTasks}
-          onRetry={handleRetryTask}
-        />
-
-        <EventLog logs={logs} />
+      <section className="card">
+        <div className="row">
+          <h2>3. MongoDB Dead Letter Queue (DLQ)</h2>
+          <button className="btn small" onClick={fetchFailedTasks}>Refresh</button>
+        </div>
+        {failedTasks.length === 0 ? (
+          <p className="empty">No failed tasks in DLQ.</p>
+        ) : (
+          <div className="dlq-list">
+            {failedTasks.map((t) => (
+              <div key={t.taskId} className="dlq-item">
+                <div>
+                  <div className="mono">{t.taskId}</div>
+                  <div className="error-msg">{t.errorResult}</div>
+                </div>
+                <button className="btn warn small" onClick={() => retryTask(t.taskId)}>
+                  Retry
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
       </section>
     </div>
   );

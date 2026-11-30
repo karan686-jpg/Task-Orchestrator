@@ -22,6 +22,9 @@ build/
 
 # Study & Notes Extraction Tools (Isolated from project deployment)
 study_materials/
+Revision.txt
+archi.txt
+rev_answer.txt
 
 # Python cache & outputs
 __pycache__/
@@ -29,9 +32,10 @@ __pycache__/
 *.pyo
 .pytest_cache/
 
-# Generated Task Artifacts & Reports
-generated_reports/
-backend/generated_reports/
+# Generated Task Artifacts & Reports (Ignore runtime PDFs, preserve folder structure)
+backend/generated_reports/*.pdf
+generated_reports/*.pdf
+!backend/generated_reports/.gitkeep
 
 # OS and IDE files
 .DS_Store

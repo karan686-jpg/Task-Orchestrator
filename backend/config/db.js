@@ -2,17 +2,14 @@ const mongoose = require("mongoose");
 
 const connectDB = async () => {
   try {
-    const MONGODB_URI = process.env.MONGODB_URI;
-    if (!MONGODB_URI) {
-      throw new Error("MONGODB_URI is not defined. Ensure backend/.env is loaded.");
-    }
-    const conn = await mongoose.connect(MONGODB_URI, {
-      serverSelectionTimeoutMS: 15000,
-      socketTimeoutMS: 45000,
-    });
-    console.log(`MongoDB Connected: ${conn.connection.host}`);
+    const uri =
+      process.env.MONGODB_URI ||
+      process.env.MONGO_URI ||
+      "mongodb://127.0.0.1:27017/task-orchestrator";
+    await mongoose.connect(uri);
+    console.log("MongoDB connected");
   } catch (error) {
-    console.error(`Error connecting to MongoDB: ${error.message}`);
+    console.error("MongoDB connection error:", error.message);
     process.exit(1);
   }
 };
