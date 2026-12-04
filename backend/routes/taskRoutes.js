@@ -17,7 +17,7 @@ const JOB_OPTIONS = {
 
 // --- SSE & Redis Pub/Sub ---
 const subscriber = redisClient.duplicate();
-let sseClients = [];
+const sseClients = new Set();
 
 subscriber.subscribe("task_updates", (err) => {
   if (err) console.error("Redis Pub/Sub error:", err.message);
@@ -25,31 +25,25 @@ subscriber.subscribe("task_updates", (err) => {
 
 subscriber.on("message", (channel, message) => {
   if (channel !== "task_updates") return;
-  sseClients = sseClients.filter((client) => {
-    try {
-      client.res.write(`data: ${message}\n\n`);
-      return true;
-    } catch {
-      return false;
-    }
-  });
+  for (const client of sseClients) {
+    if (!client.destroyed) client.write(`data: ${message}\n\n`);
+  }
 });
 
 // GET /tasks/events/stream — Live SSE updates pushed via Redis Pub/Sub
-router.get("/events/stream", (req, res) => {
+router.get("/events/stream", (_req, res) => {
   res.setHeader("Content-Type", "text/event-stream");
   res.setHeader("Cache-Control", "no-cache, no-transform");
   res.setHeader("Connection", "keep-alive");
   res.flushHeaders?.();
 
-  const clientId = Date.now().toString();
-  sseClients.push({ id: clientId, res });
+  sseClients.add(res);
   res.write(`data: ${JSON.stringify({ type: "CONNECTED" })}\n\n`);
 
   const keepAlive = setInterval(() => res.write(": heartbeat\n\n"), 25000);
-  req.on("close", () => {
+  res.on("close", () => {
     clearInterval(keepAlive);
-    sseClients = sseClients.filter((c) => c.id !== clientId);
+    sseClients.delete(res);
   });
 });
 

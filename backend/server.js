@@ -13,6 +13,10 @@ connectDB();
 
 app.use(cors());
 app.use(express.json());
+app.get("/healthz", (_req, res) => {
+  const ready = mongoose.connection.readyState === 1 && redisClient.status === "ready";
+  res.status(ready ? 200 : 503).json({ status: ready ? "ready" : "unavailable" });
+});
 app.use("/tasks", taskRoutes);
 
 const PORT = process.env.PORT || 5000;
